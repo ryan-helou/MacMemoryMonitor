@@ -1,0 +1,18 @@
+name: Feedback or advice
+description: Tell me what you think — what works, what's confusing, what you'd change
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: Anything goes — first impressions, design advice, "I almost uninstalled it because…". It all helps.
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Your feedback
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Your Mac (optional)
+      placeholder: e.g. MacBook Air M1, 8 GB

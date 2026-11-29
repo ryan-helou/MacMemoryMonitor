@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions and ideas
+  - name: Questions, ideas and chat
     url: https://github.com/ryan-helou/MacMemoryMonitor/discussions
-    about: Ask questions or share tips in Discussions.
+    about: Ask a question, share a tip or just say hi in Discussions.
+  - name: Security problem
+    url: https://github.com/ryan-helou/MacMemoryMonitor/security/advisories/new
+    about: Report it privately instead of opening a public issue.

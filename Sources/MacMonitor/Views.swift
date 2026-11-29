@@ -444,6 +444,10 @@ struct SettingsView: View {
             HStack {
                 Button("Copy diagnostics") { m.copyDiagnostics() }
                     .help("Copies a short report (no personal names) to paste into a bug report on GitHub")
+                Button("Send feedback") {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/\(Updates.repo)/issues/new/choose")!)
+                }
+                .help("Report a bug, suggest an idea or tell the developer what you think (opens GitHub)")
                 ConfirmButton(title: "Reset to defaults") {
                     m.resetSettings(); disabledTips = []
                     stepAwayMinutes = 15; restartAboveGB = 1.5; alertEveryMinutes = 15

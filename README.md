@@ -102,8 +102,9 @@ Developers can change every threshold in one file: [`Sources/MacMonitor/Config.s
 
 ## Help make it better
 
-Bug reports, ideas and code are all welcome.
+I'm one developer and I read everything. Advice, ideas, complaints and code are all welcome.
 
+- **Got feedback or advice?** [Tell me here](https://github.com/ryan-helou/MacMemoryMonitor/issues/new?template=feedback.yml), or use **Settings → Send feedback** in the app.
 - **Found a bug?** Settings → **Copy diagnostics**, then [open an issue](https://github.com/ryan-helou/MacMemoryMonitor/issues/new/choose) and paste it (no personal names are included).
 - **Want to help?** Start with a [good first issue](https://github.com/ryan-helou/MacMemoryMonitor/labels/good%20first%20issue) and read [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Questions or tips?** Head to [Discussions](https://github.com/ryan-helou/MacMemoryMonitor/discussions).
