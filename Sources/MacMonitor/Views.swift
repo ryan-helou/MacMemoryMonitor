@@ -164,6 +164,15 @@ struct GroupRow: View {
     @State private var expanded = false
     @State private var hovering = false
 
+    init(group: ProcGroup, indent: Bool = false) {
+        self.group = group
+        self.indent = indent
+        if Demo.on {
+            _hovering = State(initialValue: Demo.env["MM_HOVER"] == group.id)
+            _expanded = State(initialValue: Demo.env["MM_EXPAND"] != nil && group.kind == .claudeAll)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 1) {
             HStack(spacing: 8) {
@@ -255,7 +264,7 @@ struct GroupIcon: View {
         case .app:
             if let p = group.bundlePath { Image(nsImage: IconCache.icon(p)).resizable() }
         case .claudeAll:
-            Image(systemName: "sparkles").foregroundStyle(.orange).font(.title3)
+            ClawdIcon()
         case .claudeSession:
             Image(systemName: "terminal").foregroundStyle(.secondary)
         case .script:
@@ -747,5 +756,32 @@ struct IconButton: View {
         }
         .zIndex(hover ? 1 : 0)
         .onHover { h in withAnimation(.easeOut(duration: 0.1)) { hover = h } }
+    }
+}
+
+/// Claw'd, Claude Code's pixel mascot, drawn as a 12×8 pixel grid so it stays crisp at any size.
+struct ClawdIcon: View {
+    private static let rows = [
+        "..########..",
+        "..#B####B#..",
+        "############",
+        "############",
+        "..########..",
+        "..########..",
+        "..#.#..#.#..",
+        "..#.#..#.#..",
+    ]
+    var body: some View {
+        Canvas { ctx, size in
+            let cell = min(size.width / 12, size.height / 8)
+            let x0 = (size.width - cell * 12) / 2, y0 = (size.height - cell * 8) / 2
+            for (y, row) in Self.rows.enumerated() {
+                for (x, ch) in row.enumerated() where ch != "." {
+                    let r = CGRect(x: x0 + CGFloat(x) * cell, y: y0 + CGFloat(y) * cell, width: cell + 0.5, height: cell + 0.5)
+                    ctx.fill(Path(r), with: .color(ch == "B" ? .black : Color(red: 0.85, green: 0.47, blue: 0.34)))
+                }
+            }
+        }
+        .accessibilityLabel("Claude Code")
     }
 }

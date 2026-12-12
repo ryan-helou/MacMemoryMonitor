@@ -3,6 +3,10 @@ import Foundation
 /// `--demo` shows made-up data, for screenshots and trying the app without touching anything real.
 enum Demo {
     static let on = CommandLine.arguments.contains("--demo")
+    /// For promo captures: MM_DEMO_STATE=after shows the Mac once Chrome was quit; MM_HOVER=<row id> and
+    /// MM_EXPAND=1 force a row's hover / the Claude Code list open, since screenshots can't hover.
+    static let env = ProcessInfo.processInfo.environment
+    static var after: Bool { on && env["MM_DEMO_STATE"] == "after" }
 
     static var snapshot: MemorySnapshot {
         var s = MemorySnapshot()
@@ -10,6 +14,9 @@ enum Demo {
         s.total = 8 * gb; s.app = 3 * gb; s.wired = 2 * gb; s.compressed = 2 * gb
         s.swapUsed = 3 * gb + gb / 2; s.swapTotal = 4 * gb; s.pressureLevel = 2; s.freePercent = 28
         s.swapInRate = 9 * 1_048_576; s.cpuUsage = 34; s.diskFree = 60 * gb
+        if after {
+            s.app = 2 * gb; s.compressed = gb; s.swapUsed = gb; s.pressureLevel = 1; s.freePercent = 54; s.swapInRate = 0
+        }
         return s
     }
 
@@ -36,6 +43,7 @@ enum Demo {
             session(90021, "Refactor auth", "api", 290, 160),
             ProcGroup(id: "system", kind: .system, name: "macOS & system services", memory: 2300 * mb),
         ]
+        if after { r.groups.removeAll { $0.bundleID == "com.google.Chrome" } }
         return r
     }
 
