@@ -1,10 +1,23 @@
 import Foundation
 import Darwin
 
+/// The coding agents whose sessions are tracked, paused and resumed.
+enum Agent: String, CaseIterable, Codable {
+    case claude, codex
+    var name: String { self == .claude ? "Claude Code" : "Codex" }
+    /// Command that picks a paused session back up in a terminal.
+    func resumeCommand(_ id: String?) -> String {
+        switch self {
+        case .claude: id.map { "claude --resume \($0)" } ?? "claude --continue"
+        case .codex: id.map { "codex resume \($0)" } ?? "codex resume --last"
+        }
+    }
+}
+
 enum GroupKind: Hashable {
     case app             // a regular app (Chrome, Spotify, Teams…) incl. all its helper processes
-    case claudeSession   // one Claude Code session incl. its MCP servers and anything it spawned
-    case claudeAll       // synthetic parent row holding every session
+    case claudeSession   // one agent session (Claude Code or Codex) incl. its MCP servers and anything it spawned
+    case claudeAll       // synthetic parent row holding every session of one agent
     case script          // a background process/script not belonging to an app
     case system          // macOS itself — shown, never acted on
 }
@@ -28,7 +41,11 @@ struct ProcGroup: Identifiable {
     var sessionTitle: String?      // the title shown in the Claude sidebar
     var lastActivity: Date?        // last message in or out
     var transcriptBytes: UInt64 = 0
-    var tty: String?               // terminal device (e.g. "ttys003") for sessions run in a terminal       // a command/background job the session started after launch → never auto-pause
+    var tty: String?               // terminal device (e.g. "ttys003") for sessions run in a terminal
+    var agent: Agent = .claude
+    var sessionID: String?         // the conversation id, for resuming it later
+    var mcpCount = 0               // MCP servers this session started
+    var mcpMemory: UInt64 = 0
     var processCount: Int { pids.count }
 }
 
@@ -70,6 +87,7 @@ final class ProcessScanner {
     private var cwdCache: [pid_t: String] = [:]
     private var bundleIDCache: [String: String] = [:]
     private let sessionLookup = ClaudeSessionLookup()
+    private let codexLookup = CodexSessionLookup()
     private let timebase: mach_timebase_info_data_t
     private let myPid = getpid()
 
@@ -147,15 +165,25 @@ final class ProcessScanner {
             }
         }
 
-        // 1. Claude Code sessions (+ every MCP server / tool they spawned).
-        let isClaudeCode: (RawProc) -> Bool = { [unowned self] in self.looksLikeClaudeCode($0) }
-        for p in procs.values where isClaudeCode(p) && p.pid != myPid {
-            if let parent = procs[p.ppid], isClaudeCode(parent) { continue } // nested → belongs to parent session
+        func isDescendant(_ pid: pid_t, of root: pid_t) -> Bool {
+            var cur = pid
+            for _ in 0..<64 { if cur == root { return true }; guard let pp = procs[cur]?.ppid, pp > 1 else { return false }; cur = pp }
+            return false
+        }
+
+        // 1. Agent sessions: Claude Code and Codex (+ every MCP server / tool they spawned).
+        let agentOf: (RawProc) -> Agent? = { [unowned self] p in
+            self.looksLikeClaudeCode(p) ? .claude : self.looksLikeCodex(p, parent: procs[p.ppid]) ? .codex : nil
+        }
+        for p in procs.values where p.pid != myPid {
+            guard let agent = agentOf(p) else { continue }
+            if let parent = procs[p.ppid], agentOf(parent) != nil { continue } // nested → belongs to parent session
             let id = "s\(p.pid)"
             let cwd = cwdCache[p.pid] ?? cwdProvider(p.pid)
             cwdCache[p.pid] = cwd
             let folder = cwd.isEmpty ? "Session \(p.pid)" : (cwd as NSString).lastPathComponent
             groups[id] = ProcGroup(id: id, kind: .claudeSession, name: folder, rootPid: p.pid, started: p.start, cwd: cwd)
+            groups[id]!.agent = agent
             addSubtree(p.pid, to: id)
             // Desktop sessions run as Claude.app → disclaimer → claude; terminal ones have a shell as parent.
             groups[id]!.fromDesktop = (procs[p.ppid]?.path.contains("/Claude.app/") ?? false)
@@ -166,10 +194,17 @@ final class ProcessScanner {
             let late = groups[id]!.pids.compactMap { procs[$0] }
                 .filter { $0.pid != p.pid && $0.start.timeIntervalSince(p.start) > Config.sessionTaskGrace }
             if let task = late.max(by: { $0.start < $1.start }) { groups[id]!.runningTask = task.name }
-            let info = sessionInfoProvider(p.pid)
+            let early = groups[id]!.pids.compactMap { procs[$0] }
+                .filter { $0.ppid == p.pid && $0.start.timeIntervalSince(p.start) <= Config.sessionTaskGrace && !shellNames.contains($0.name) }
+            groups[id]!.mcpCount = early.count
+            groups[id]!.mcpMemory = early.reduce(0) { total, c in
+                total + groups[id]!.pids.compactMap { procs[$0] }.filter { isDescendant($0.pid, of: c.pid) }.reduce(0) { $0 + $1.footprint }
+            }
+            let info = agent == .codex ? codexLookup.info(cwd: cwd, started: p.start, args: argsProvider(p.pid)) : sessionInfoProvider(p.pid)
             groups[id]!.sessionTitle = info.title
             groups[id]!.lastActivity = info.lastActivity
             groups[id]!.transcriptBytes = info.transcriptBytes
+            groups[id]!.sessionID = info.id
         }
 
         // 2. Apps (everything inside one .app bundle) and macOS itself.
@@ -249,6 +284,17 @@ final class ProcessScanner {
             return yes
         }
         return false
+    }
+
+    /// The Codex CLI: a native `codex` binary (standalone, Homebrew, npm's vendor copy, or the one ChatGPT.app ships),
+    /// or node running @openai/codex. Not the background server an app (ChatGPT, VS Code) starts for itself.
+    func looksLikeCodex(_ p: RawProc, parent: RawProc?) -> Bool {
+        let native = p.name == "codex" || p.name.hasPrefix("codex-")
+        let viaNode = p.name == "node" && argsProvider(p.pid).dropFirst().contains { $0.contains("@openai/codex") || $0.hasSuffix("/codex.js") }
+        guard native || viaNode else { return false }
+        if let parent, let bundle = outerBundle(parent.path), !terminalApps.contains((bundle as NSString).lastPathComponent) { return false }
+        let sub = argsProvider(p.pid).dropFirst().first { !$0.hasPrefix("-") } ?? ""
+        return !["app-server", "mcp-server", "mcp", "proto", "login", "logout", "completion"].contains(sub)
     }
 
     private func isSystem(_ p: RawProc) -> Bool {

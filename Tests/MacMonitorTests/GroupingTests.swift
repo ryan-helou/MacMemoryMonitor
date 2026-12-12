@@ -102,6 +102,30 @@ final class GroupingTests: XCTestCase {
         XCTAssertEqual(session?.memory, 225 * mb)
     }
 
+    func testCodexCliInATerminalIsASession() {
+        var codex = proc(82, parent: 81, "/Applications/ChatGPT.app/Contents/Resources/codex", mb: 300)
+        codex.tty = 0x1000004
+        let groups = group([
+            proc(80, parent: 1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+            proc(81, parent: 80, "/bin/zsh"),
+            codex,
+            proc(83, parent: 82, "/opt/homebrew/bin/uvx", mb: 40, startedAfter: 1),
+        ])
+        let session = groups.first { $0.kind == .claudeSession }
+        XCTAssertEqual(session?.agent, .codex)
+        XCTAssertEqual(session?.memory, 340 * mb)
+        XCTAssertEqual(session?.mcpCount, 1)
+    }
+
+    func testChatGPTAppsOwnCodexServerIsNotASession() {
+        let groups = group([
+            proc(90, parent: 1, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", mb: 400),
+            proc(91, parent: 90, "/Applications/ChatGPT.app/Contents/Resources/codex", mb: 80),
+        ])
+        XCTAssertNil(groups.first { $0.kind == .claudeSession }, "the app's built-in codex helper belongs to ChatGPT")
+        XCTAssertEqual(groups.first { $0.kind == .app }?.memory, 480 * mb)
+    }
+
     func testScriptStartedFromATerminalStandsAlone() {
         let groups = group([
             proc(30, parent: 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),

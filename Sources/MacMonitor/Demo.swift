@@ -20,6 +20,16 @@ enum Demo {
         return s
     }
 
+    /// 3 minutes of made-up pressure readings for the header graph: climbing into the red, or (after) dropping back.
+    static var pressureSeries: [Double] {
+        (0..<Config.historyLength).map { i in
+            let t = Double(i) / Double(Config.historyLength - 1)
+            let base = after ? (t < 0.8 ? 70 + 6 * sin(t * 9) : 72 - (t - 0.8) / 0.2 * 26) : 48 + 22 * t + 5 * sin(t * 11)
+            return base + 2 * sin(Double(i) * 1.7)
+        }
+    }
+    static func jitter(_ p: Int, _ tick: Int) -> Double { Double(p) + 1.5 * sin(Double(tick) * 1.3) }
+
     static func scan() -> ScanResult {
         let mb: UInt64 = 1_048_576
         func app(_ name: String, _ path: String, _ id: String, _ m: UInt64, _ n: Int) -> ProcGroup {
@@ -29,6 +39,7 @@ enum Demo {
             var g = ProcGroup(id: "s\(pid)", kind: .claudeSession, name: folder, memory: m * mb, pids: [pid, pid + 1], rootPid: pid,
                               started: Date().addingTimeInterval(-7200), cwd: "/Users/demo/\(folder)")
             g.fromDesktop = true; g.sessionTitle = title; g.lastActivity = Date().addingTimeInterval(-minsAgo * 60)
+            g.mcpCount = 4; g.mcpMemory = 110 * mb
             return g
         }
         var r = ScanResult()
@@ -41,6 +52,8 @@ enum Demo {
             session(90001, "Fix checkout flow", "shop-app", 420, 1),
             session(90011, "Write launch blog post", "website", 310, 48),
             session(90021, "Refactor auth", "api", 290, 160),
+            { var g = session(90031, "billing-service", "billing-service", 340, 6); g.agent = .codex; g.sessionTitle = nil
+              g.fromDesktop = false; g.mcpCount = 2; g.mcpMemory = 60 * mb; return g }(),
             ProcGroup(id: "system", kind: .system, name: "macOS & system services", memory: 2300 * mb),
         ]
         if after { r.groups.removeAll { $0.bundleID == "com.google.Chrome" } }

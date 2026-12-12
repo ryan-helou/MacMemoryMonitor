@@ -6,7 +6,10 @@ import UserNotifications
 struct Tip: Identifiable {
     let id: String
     let icon: String
-    let text: String
+    let title: String
+    var detail: String? = nil
+    /// Red-orange instead of the calm accent: something is hurting right now.
+    var urgent = false
     var actionTitle: String? = nil
     var confirm = false
     var action: (() -> Void)? = nil
@@ -16,10 +19,15 @@ struct Tip: Identifiable {
 final class Monitor: ObservableObject {
     @Published private(set) var mem = MemorySnapshot()
     @Published private(set) var recent: [Double] = []
+    @Published private(set) var freed = FreedLog.stats()
     @Published private(set) var rows: [ProcGroup] = []
     @Published private(set) var tips: [Tip] = []
     @Published private(set) var actionLog: [String] = []
-    @Published private(set) var updateAvailable: (String, URL)?
+    @Published private(set) var updateAvailable: Updates.Release?
+    @Published private(set) var paused: [PausedSession] = PausedStore.load()
+    @Published var toast: Toast?
+    /// Screen to open the panel on next (from the menu bar's right-click menu).
+    @Published var requestedScreen: Screen?
     @Published var updateStatus: String?
     /// Also pause Claude Code sessions running in a terminal (they print how to resume in their tab).
     @Published var pauseTerminalSessions: Bool { didSet { UserDefaults.standard.set(pauseTerminalSessions, forKey: "pauseTerminalSessions") } }
@@ -72,10 +80,20 @@ final class Monitor: ObservableObject {
         updateCheckDays = d.object(forKey: "updateCheckDays") as? Int ?? (d.bool(forKey: "weeklyUpdateCheck") ? 7 : 0)
         menuBarStyle = d.string(forKey: "menuBarStyle") ?? "percent"
         onboarded = d.bool(forKey: "onboarded")
+        if Demo.on {   // demo mode never shows your real settings (screenshots, promo videos)
+            guardEnabled = true; alertsEnabled = true; autoPauseEnabled = true; autoPauseMinutes = 15
+            smartPause = false; keepRecentSessions = 1; nightlyClaudeRestart = true; pauseTerminalSessions = false
+            expendable = ["com.spotify.client", "com.hnc.Discord"]; menuBarStyle = "percent"; updateCheckDays = 7; onboarded = true
+        }
     }
 
     func start() {
         if canNotify { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+        if Demo.on { recent = Demo.pressureSeries }
+        if Demo.on, let t = Demo.env["MM_TOAST"] {   // promo captures: a toast frozen on screen
+            let parts = t.components(separatedBy: "|")
+            toast = Toast(text: parts[0], actionTitle: parts.count > 1 ? parts[1] : nil, action: parts.count > 1 ? {} : nil)
+        }
         sampleMemory()
         scanNow()
         let ws = NSWorkspace.shared
@@ -103,7 +121,7 @@ final class Monitor: ObservableObject {
     private func sampleMemory() {
         mem = Demo.on ? Demo.snapshot : sampler.sample()
         history.record(mem, rows: rows)
-        recent.append(Double(mem.pressurePercent))
+        recent.append(Demo.on ? Demo.jitter(mem.pressurePercent, tick) : Double(mem.pressurePercent))
         if recent.count > Config.historyLength { recent.removeFirst(recent.count - Config.historyLength) }
     }
 
@@ -141,10 +159,10 @@ final class Monitor: ObservableObject {
                 var state: String
                 if let task = g.runningTask { state = "running \(task)" }
                 else if idle < 120 { state = "active now" }
-                else { state = "last used \(fmtDuration(idle)) ago" }
+                else { state = "idle \(fmtDuration(idle))" }
                 if pausing.contains(g.rootPid) { state = "pausing…" }
                 g.detail = g.sessionTitle != nil ? "\(folder) · \(state)" : state
-                if !g.fromDesktop { g.detail = "terminal · " + g.detail }
+                if !g.fromDesktop && g.agent == .claude { g.detail = "terminal · " + g.detail }
                 sessions.append(g)
             case .system:
                 g.detail = "Can't be quit — shown for context"
@@ -170,14 +188,26 @@ final class Monitor: ObservableObject {
         autoPause(sessions, now: now)
         nightlyRestart(sessions, now: now)
 
-        if !sessions.isEmpty {
-            sessions.sort { $0.memory > $1.memory }
-            var all = ProcGroup(id: "claude-all", kind: .claudeAll, name: "Claude Code")
-            all.memory = sessions.reduce(0) { $0 + $1.memory }
-            all.cpu = sessions.reduce(0) { $0 + $1.cpu }
-            all.pids = sessions.flatMap(\.pids)
-            all.children = sessions
-            all.detail = "\(sessions.count) session\(sessions.count == 1 ? "" : "s") · \(roomText(sessions))"
+        // A session that is running again (resumed by hand) no longer needs its "paused" entry.
+        let liveIDs = Set(sessions.compactMap(\.sessionID))
+        if paused.contains(where: { $0.sessionID.map(liveIDs.contains) ?? false }) {
+            paused.removeAll { $0.sessionID.map(liveIDs.contains) ?? false }
+            PausedStore.save(paused)
+        }
+        sessions.sort { $0.memory > $1.memory }
+        for agent in Agent.allCases {
+            let mine = sessions.filter { $0.agent == agent }
+            let parked = paused.filter { $0.agent == agent }
+            guard !mine.isEmpty || !parked.isEmpty else { continue }
+            var all = ProcGroup(id: "\(agent.rawValue)-all", kind: .claudeAll, name: agent.name)
+            all.agent = agent
+            all.memory = mine.reduce(0) { $0 + $1.memory }
+            all.cpu = mine.reduce(0) { $0 + $1.cpu }
+            all.pids = mine.flatMap(\.pids)
+            all.children = mine
+            var parts = ["\(mine.count) running"]
+            if !parked.isEmpty { parts.append("\(parked.count) paused") }
+            all.detail = parts.joined(separator: " · ")
             others.append(all)
         }
         others.sort { $0.memory > $1.memory }
@@ -207,20 +237,21 @@ final class Monitor: ObservableObject {
         let now = Date()
 
         if Double(mem.swapUsed) > Config.tipSwapUsed {
-            let text = mem.health == .healthy
-                ? "\(fmtBytes(mem.swapUsed)) is parked on disk (swap). Harmless while nothing reads it back, but your memory is full — the next app you open will lag."
-                : "\(fmtBytes(mem.swapUsed)) has spilled to disk and macOS is reading it back — that's the lag. Close or pause the biggest items below."
-            t.append(Tip(id: "swap", icon: "exclamationmark.triangle.fill", text: text))
+            t.append(mem.health == .healthy
+                ? Tip(id: "swap", icon: "externaldrive.fill", title: "\(fmtBytes(mem.swapUsed)) parked on disk",
+                      detail: "Harmless for now, but memory is full, so the next app you open may lag.")
+                : Tip(id: "swap", icon: "exclamationmark.triangle.fill", title: "\(fmtBytes(mem.swapUsed)) spilled to disk. That's the lag.",
+                      detail: "Close or pause the biggest items below.", urgent: true))
         }
         if lastScan.claudeBinaries > 0 && sessions.isEmpty {
-            t.append(Tip(id: "layout", icon: "questionmark.circle",
-                         text: "Claude Code is running, but its sessions weren't recognised — a Claude update may have changed how they start. Please report it on GitHub.",
+            t.append(Tip(id: "layout", icon: "questionmark.circle", title: "Couldn't read your Claude Code sessions",
+                         detail: "A Claude update may have changed how they start.",
                          actionTitle: "Report", action: { NSWorkspace.shared.open(URL(string: "https://github.com/\(Updates.repo)/issues")!) }))
         }
         for leak in history.leaks().prefix(2) {
             let g = rows.first { $0.id == leak.id }
-            var tip = Tip(id: "leak\(leak.id)", icon: "chart.line.uptrend.xyaxis",
-                          text: "\(leak.name) grew by \(fmtBytes(leak.growth)) over \(String(format: "%.0f", leak.hours)) hours and keeps climbing. Restarting it gives that back.")
+            var tip = Tip(id: "leak\(leak.id)", icon: "chart.line.uptrend.xyaxis", title: "\(leak.name) keeps growing",
+                          detail: "+\(fmtBytes(leak.growth)) over \(String(format: "%.0f", leak.hours)) hours. A restart gives it back.")
             if let g, canQuit(g) {
                 tip.actionTitle = "Restart"; tip.confirm = true
                 tip.action = { [weak self] in self?.relaunch(g) }
@@ -229,34 +260,35 @@ final class Monitor: ObservableObject {
         }
         if sessions.count >= Config.tipClaudeSessions {
             let total = sessions.reduce(0) { $0 + $1.memory }
-            var tip = Tip(id: "claude", icon: "sparkles",
-                          text: "\(sessions.count) Claude Code sessions are open (\(fmtBytes(total))), \(roomText(sessions)). Pausing one keeps its conversation — reopen it from the Claude sidebar.")
+            let who = Set(sessions.map(\.agent)).count > 1 ? "AI coding" : sessions[0].agent.name
+            var tip = Tip(id: "claude", icon: "sparkles", title: "\(sessions.count) \(who) sessions · \(fmtBytes(total))",
+                          detail: "\(roomText(sessions).prefix(1).uppercased() + roomText(sessions).dropFirst()). Paused ones can be resumed in one click.")
             let idle = idleSessions(olderThan: 3600)
             if !idle.isEmpty {
-                tip.actionTitle = "Pause \(idle.count) unused 1h+"; tip.confirm = true
+                tip.actionTitle = "Pause \(idle.count) idle"; tip.confirm = true
                 tip.action = { [weak self] in idle.forEach { self?.endSession($0) } }
             }
             t.append(tip)
         }
         let byFolder = Dictionary(grouping: sessions.filter { $0.cwd != nil }, by: { $0.cwd! })
         if let dup = byFolder.first(where: { $0.value.count > 1 }) {
-            t.append(Tip(id: "dup", icon: "square.on.square",
-                         text: "\(dup.value.count) sessions are open in \((dup.key as NSString).lastPathComponent). Finish one and pause the others to save ~\(fmtBytes(dup.value.dropFirst().reduce(0) { $0 + $1.memory }))."))
+            t.append(Tip(id: "dup", icon: "square.on.square", title: "\(dup.value.count) sessions open in \((dup.key as NSString).lastPathComponent)",
+                         detail: "Pause the extras to save ~\(fmtBytes(dup.value.dropFirst().reduce(0) { $0 + $1.memory }))."))
         }
         if let huge = sessions.first(where: { Double($0.memory) > Config.hugeSessionMemory || $0.transcriptBytes > Config.hugeTranscript }) {
-            t.append(Tip(id: "huge", icon: "text.alignleft",
-                         text: "“\(huge.name)” has a very long conversation (\(fmtBytes(huge.memory)) in memory). Run /compact in it, or start a fresh session when that task is done."))
+            t.append(Tip(id: "huge", icon: "text.alignleft", title: "“\(huge.name)” is a very long chat",
+                         detail: "\(fmtBytes(huge.memory)) in memory. Run /compact in it, or start fresh when the task is done."))
         }
         let audit = mcpAudit
         if !sessions.isEmpty, audit.globalLocalServers.count >= 3 {
             let cost = Double(audit.globalLocalServers.count * sessions.count) * Config.mcpServerCost
-            t.append(Tip(id: "mcp", icon: "puzzlepiece.extension",
-                         text: "\(audit.globalLocalServers.count) MCP servers (\(audit.globalLocalServers.prefix(4).joined(separator: ", "))…) start in every Claude session — about \(fmtBytes(UInt64(cost))) right now. Add the ones you rarely use to just the projects that need them (claude mcp add -s local)."))
+            t.append(Tip(id: "mcp", icon: "puzzlepiece.extension", title: "\(audit.globalLocalServers.count) MCP servers start in every session",
+                         detail: "~\(fmtBytes(UInt64(cost))) right now. Scope rarely used ones to their project: claude mcp add -s local"))
         }
         if let chrome = apps.first(where: { $0.bundleID == "com.google.Chrome" }), Double(chrome.memory) > Config.tipChromeMemory {
-            t.append(Tip(id: "chrome", icon: "globe",
-                         text: "Chrome is using \(fmtBytes(chrome.memory)). Memory Saver unloads tabs you aren't looking at; Shift+Esc in Chrome shows which tab is heaviest.",
-                         actionTitle: "Open setting", action: {
+            t.append(Tip(id: "chrome", icon: "globe", title: "Chrome is using \(fmtBytes(chrome.memory))",
+                         detail: "Memory Saver unloads idle tabs. Shift+Esc in Chrome shows the heaviest one.",
+                         actionTitle: "Memory Saver", action: {
                              let p = Process()
                              p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                              p.arguments = ["-a", "Google Chrome", "chrome://settings/performance"]
@@ -268,39 +300,40 @@ final class Monitor: ObservableObject {
             return now.timeIntervalSince(lastFront[id] ?? launched) >= Config.unusedAppHours * 3600
         }
         if !unused.isEmpty {
-            t.append(Tip(id: "unused", icon: "moon.zzz",
-                         text: "\(unused.map(\.name).joined(separator: ", ")) \(unused.count == 1 ? "hasn't" : "haven't") been used in \(Int(Config.unusedAppHours))+ hours (\(fmtBytes(unused.reduce(0) { $0 + $1.memory }))).",
+            t.append(Tip(id: "unused", icon: "moon.zzz", title: "Unused for \(Int(Config.unusedAppHours))+ hours",
+                         detail: "\(unused.map(\.name).joined(separator: ", ")) · \(fmtBytes(unused.reduce(0) { $0 + $1.memory }))",
                          actionTitle: "Quit \(unused.count == 1 ? "it" : "them")", confirm: true,
                          action: { [weak self] in unused.forEach { self?.quit($0) } }))
         } else {
             let webApps = apps.filter { Config.webAppBundleIDs.contains($0.bundleID ?? "") }
             if webApps.count >= 2 {
-                t.append(Tip(id: "electron", icon: "square.stack.3d.up",
-                             text: "\(webApps.map(\.name).joined(separator: ", ")) each run a full browser engine (\(fmtBytes(webApps.reduce(0) { $0 + $1.memory })) together). Quit the ones you aren't using."))
+                t.append(Tip(id: "electron", icon: "square.stack.3d.up", title: "\(webApps.count) apps each run a full browser",
+                             detail: "\(webApps.map(\.name).joined(separator: ", ")) · \(fmtBytes(webApps.reduce(0) { $0 + $1.memory })) together. Quit the ones you aren't using."))
             }
         }
         for h in lastScan.hogs.prefix(2) {
             let pid = h.pid
-            t.append(Tip(id: "hog\(pid)", icon: "flame.fill", text: "\(h.name) is using \(Int(h.cpu))% CPU.",
+            t.append(Tip(id: "hog\(pid)", icon: "flame.fill", title: "\(h.name) is using \(Int(h.cpu))% CPU", urgent: true,
                          actionTitle: "Stop it", confirm: true,
                          action: { [weak self] in self?.terminate(pids: [pid], label: h.name) }))
         }
         if lastScan.spotlightCPU > Config.tipSpotlightCPU {
-            t.append(Tip(id: "spotlight", icon: "magnifyingglass",
-                         text: "Spotlight is indexing (\(Int(lastScan.spotlightCPU))% CPU). It settles on its own."))
+            t.append(Tip(id: "spotlight", icon: "magnifyingglass", title: "Spotlight is indexing",
+                         detail: "\(Int(lastScan.spotlightCPU))% CPU. It settles on its own."))
         }
         let up = uptime()
         if up > Config.restartReminderDays * 86_400 && Double(mem.swapUsed) > Config.restartReminderSwap {
-            t.append(Tip(id: "restart", icon: "arrow.clockwise",
-                         text: "Your Mac has been on for \(Int(up / 86_400)) days with \(fmtBytes(mem.swapUsed)) in swap. A restart clears it all."))
+            t.append(Tip(id: "restart", icon: "arrow.clockwise", title: "On for \(Int(up / 86_400)) days",
+                         detail: "\(fmtBytes(mem.swapUsed)) in swap. A restart clears it all."))
         }
         if mem.diskFree > 0 && Double(mem.diskFree) < Config.tipLowDisk {
-            t.append(Tip(id: "disk", icon: "internaldrive",
-                         text: "Only \(fmtBytes(mem.diskFree)) of disk free. Swap lives on disk, so a full disk makes lag worse. The Disk screen shows what's big."))
+            t.append(Tip(id: "disk", icon: "internaldrive", title: "Only \(fmtBytes(mem.diskFree)) of disk free",
+                         detail: "Swap lives on disk, so a full disk makes lag worse. The Disk screen shows what's big."))
         }
         if let u = updateAvailable {
-            t.append(Tip(id: "update", icon: "arrow.down.circle", text: "Mac Memory Monitor \(u.0) is available.",
-                         actionTitle: "Download", action: { NSWorkspace.shared.open(u.1) }))
+            t.append(Tip(id: "update", icon: "arrow.down.circle", title: "Version \(u.version) is available",
+                         detail: "Installs in a few seconds and reopens.",
+                         actionTitle: "Install", action: { [weak self] in self?.installUpdate() }))
         }
         let off = Prefs.disabledTips
         return t.filter { tip in !off.contains(where: { tip.id.hasPrefix($0) }) }
@@ -334,34 +367,81 @@ final class Monitor: ObservableObject {
                 limit = min(limit, 5 * 60)
             }
         }
-        let recent = Set(candidates.sorted { idleTime($0, now: now) < idleTime($1, now: now) }.prefix(keep).map(\.rootPid))
-        var idle = candidates.filter {
-            canAutoPause($0) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && !pausing.contains($0.rootPid)
-                && !recent.contains($0.rootPid) && idleTime($0, now: now) >= limit
-        }
-        .sorted { idleTime($0, now: now) > idleTime($1, now: now) }
+        var idle = pauseCandidates(candidates, limit: limit, keep: keep, now: now)
         if smartPause && !CommandLine.arguments.contains(where: { $0.hasPrefix("--test-autopause=") }) { idle = Array(idle.prefix(1)) }
         guard !idle.isEmpty else { return }
         for g in idle {
             pausing.insert(g.rootPid)
-            terminate(pids: g.pids, label: "Claude session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
+            terminate(pids: g.pids, label: "\(g.agent.name) session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
                       rootFirst: g.rootPid, verb: "Auto-paused")
-            if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid) }
+            if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, session: g) }
+            rememberPaused(g)
         }
         let freed = idle.reduce(0) { $0 + $1.memory }
-        notify(title: "Paused \(idle.count) unused Claude session\(idle.count == 1 ? "" : "s") · freed \(fmtBytes(freed))",
-               body: "\(idle.map(\.name).joined(separator: ", ")). Conversations are saved; reopen them from the Claude sidebar.")
+        idle.forEach { noteFreed($0.memory, .session) }
+        notify(title: "Paused \(idle.count) idle session\(idle.count == 1 ? "" : "s") · freed \(fmtBytes(freed))",
+               body: "\(idle.map(\.name).joined(separator: ", ")). Conversations are saved; resume them from Mac Memory Monitor.")
+    }
+
+    private func pauseCandidates(_ candidates: [ProcGroup], limit: TimeInterval, keep: Int, now: Date) -> [ProcGroup] {
+        let recent = Set(candidates.sorted { idleTime($0, now: now) < idleTime($1, now: now) }.prefix(keep).map(\.rootPid))
+        return candidates.filter {
+            canAutoPause($0) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && !pausing.contains($0.rootPid)
+                && !recent.contains($0.rootPid) && idleTime($0, now: now) >= limit
+        }
+        .sorted { idleTime($0, now: now) > idleTime($1, now: now) }
+    }
+
+    /// What auto-pause would do right now with the current settings (for the live preview in Settings).
+    var pausePreview: (count: Int, memory: UInt64) {
+        let sessions = rows.filter { $0.kind == .claudeAll }.flatMap(\.children)
+        if Demo.on { return (1, 290 * 1_048_576) }
+        let limit = TimeInterval((smartPause ? min(autoPauseMinutes, 5) : autoPauseMinutes) * 60)
+        let list = pauseCandidates(sessions, limit: limit, keep: keepRecentSessions, now: Date())
+        return (list.count, list.reduce(0) { $0 + $1.memory })
+    }
+
+    private func rememberPaused(_ g: ProcGroup) {
+        let entry = PausedSession(agent: g.agent, title: g.name, cwd: g.cwd, sessionID: g.sessionID, fromDesktop: g.fromDesktop,
+                                  at: Date(), memory: g.memory)
+        paused.removeAll { $0.sessionID != nil && $0.sessionID == g.sessionID }
+        paused.insert(entry, at: 0)
+        PausedStore.save(paused)
+    }
+
+    func resume(_ p: PausedSession) {
+        PausedStore.resume(p)
+        paused.removeAll { $0.id == p.id }
+        PausedStore.save(paused)
+        log("Resumed \(p.agent.name) session “\(p.title)”")
+        if p.agent == .claude && p.fromDesktop { show(Toast(text: "Opened Claude. “\(p.title)” is in its sidebar.")) }
+        rescanSoon()
+    }
+
+    func forgetPaused(_ p: PausedSession) {
+        paused.removeAll { $0.id == p.id }
+        PausedStore.save(paused)
+        settingsChanged()
+    }
+
+    func show(_ t: Toast) {
+        toast = t
+        let id = t.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if self.toast?.id == id { self.toast = nil }
+        }
     }
 
     /// Desktop sessions can always be reopened from the sidebar. Terminal ones only if you opted in, and only when
     /// we know their terminal, so we can tell you there how to resume.
     private func canAutoPause(_ g: ProcGroup) -> Bool {
-        g.fromDesktop || ((pauseTerminalSessions || CommandLine.arguments.contains { $0.hasPrefix("--test-autopause=") }) && g.tty != nil)
+        (g.fromDesktop && g.agent == .claude) || ((pauseTerminalSessions || CommandLine.arguments.contains { $0.hasPrefix("--test-autopause=") }) && g.tty != nil)
     }
 
     private func idleSessions(olderThan secs: TimeInterval) -> [ProcGroup] {
         let now = Date()
-        return (rows.first { $0.kind == .claudeAll }?.children ?? []).filter {
+        return rows.filter { $0.kind == .claudeAll }.flatMap(\.children).filter {
             canAutoPause($0) && $0.runningTask == nil && idleTime($0, now: now) >= secs
         }
     }
@@ -369,7 +449,7 @@ final class Monitor: ObservableObject {
     /// Pause every desktop session unused for 10+ minutes (from the notification button), keeping your newest one.
     func pauseUnusedNow() {
         let now = Date()
-        let sessions = rows.first { $0.kind == .claudeAll }?.children ?? []
+        let sessions = rows.filter { $0.kind == .claudeAll }.flatMap(\.children)
         let newest = sessions.min { idleTime($0, now: now) < idleTime($1, now: now) }?.rootPid
         for g in idleSessions(olderThan: 600) where g.rootPid != newest { endSession(g) }
     }
@@ -409,16 +489,51 @@ final class Monitor: ObservableObject {
     }
 
     func checkForUpdates(manual: Bool) {
-        Updates.check { [weak self] latest, url in
+        Updates.check { [weak self] release in
             guard let self else { return }
-            if let latest, let url, Updates.isNewer(latest, than: Updates.current) {
-                self.updateAvailable = (latest, url)
-                self.tips = self.buildTips(sessions: self.rows.first { $0.kind == .claudeAll }?.children ?? [])
+            let latest = release?.version
+            if let release, Updates.isNewer(release.version, than: Updates.current) {
+                self.updateAvailable = release
+                self.tips = self.buildTips(sessions: self.rows.filter { $0.kind == .claudeAll }.flatMap(\.children))
             } else if manual {
                 self.updateStatus = latest == nil ? "Couldn't reach GitHub." : "You're up to date (\(Updates.current))."
             }
-            if manual, self.updateAvailable != nil { self.updateStatus = "Version \(self.updateAvailable!.0) is available — see the tip." }
+            if manual, let u = self.updateAvailable { self.updateStatus = "Version \(u.version) is available." }
             UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+        }
+    }
+
+    func installUpdate() {
+        guard let u = updateAvailable else { return }
+        updateStatus = "Installing \(u.version)…"
+        show(Toast(text: "Installing \(u.version)… the app will reopen."))
+        Updates.install(u) { [weak self] why in
+            self?.updateStatus = why
+            self?.show(Toast(text: why, actionTitle: "Open GitHub", action: { NSWorkspace.shared.open(u.page) }))
+        }
+    }
+
+    // MARK: - Presets
+
+    func apply(_ p: Preset) {
+        autoPauseEnabled = true; smartPause = false; alertsEnabled = true
+        switch p {
+        case .gentle: autoPauseMinutes = 60; keepRecentSessions = 2; nightlyClaudeRestart = false; guardEnabled = false
+        case .balanced: autoPauseMinutes = 15; keepRecentSessions = 1; nightlyClaudeRestart = true; guardEnabled = false
+        case .aggressive: autoPauseMinutes = 10; keepRecentSessions = 1; nightlyClaudeRestart = true; guardEnabled = true
+        }
+        settingsChanged()
+    }
+
+    /// The preset the current settings match, if any.
+    var preset: Preset? {
+        guard autoPauseEnabled, !smartPause, alertsEnabled else { return nil }
+        return Preset.allCases.first { p in
+            switch p {
+            case .gentle: autoPauseMinutes == 60 && keepRecentSessions == 2 && !nightlyClaudeRestart && !guardEnabled
+            case .balanced: autoPauseMinutes == 15 && keepRecentSessions == 1 && nightlyClaudeRestart && !guardEnabled
+            case .aggressive: autoPauseMinutes == 10 && keepRecentSessions == 1 && nightlyClaudeRestart && guardEnabled
+            }
         }
     }
 
@@ -491,6 +606,11 @@ final class Monitor: ObservableObject {
         }
     }
 
+    private func noteFreed(_ bytes: UInt64, _ kind: FreedLog.Kind) {
+        FreedLog.record(bytes, kind)
+        freed = FreedLog.stats()
+    }
+
     private func log(_ s: String) {
         let f = DateFormatter(); f.dateFormat = "HH:mm"
         actionLog.insert("\(f.string(from: Date()))  \(s)", at: 0)
@@ -511,12 +631,19 @@ final class Monitor: ObservableObject {
 
     func quit(_ g: ProcGroup) {
         runningApps(g).forEach { $0.terminate() }
+        noteFreed(g.memory, .app)
+        if let path = g.bundlePath {
+            show(Toast(text: "Quit \(g.name) · freed \(fmtBytes(g.memory))", actionTitle: "Reopen", action: {
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
+            }))
+        }
         log("Quit \(g.name) (\(fmtBytes(g.memory)))")
         rescanSoon()
     }
 
     func forceQuit(_ g: ProcGroup) {
         runningApps(g).forEach { $0.forceTerminate() }
+        noteFreed(g.memory, .app)
         log("Force-quit \(g.name)")
         rescanSoon()
     }
@@ -539,15 +666,21 @@ final class Monitor: ObservableObject {
     }
 
     func endSession(_ g: ProcGroup) {
-        terminate(pids: g.pids, label: "Claude session “\(g.name)”", rootFirst: g.rootPid, verb: "Paused")
-        if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid) }
+        terminate(pids: g.pids, label: "\(g.agent.name) session “\(g.name)”", rootFirst: g.rootPid, verb: "Paused")
+        noteFreed(g.memory, .session)
+        if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, session: g) }
+        rememberPaused(g)
+        if let p = paused.first {
+            show(Toast(text: "Paused “\(g.name)” · freed \(fmtBytes(g.memory))", actionTitle: "Resume", action: { [weak self] in self?.resume(p) }))
+        }
     }
 
     /// Once a terminal session has stopped, print in its tab why, and how to pick it back up.
-    private func tellTerminal(_ tty: String, rootPid: pid_t) {
+    private func tellTerminal(_ tty: String, session g: ProcGroup) {
+        let rootPid = g.rootPid, command = g.agent.resumeCommand(g.sessionID)
         Task { @MainActor in
             for _ in 0..<20 where kill(rootPid, 0) == 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
-            let msg = "\r\n\u{23F8}  Paused by Mac Memory Monitor to free memory. Your conversation is saved.\r\n   Resume it with:  claude --continue   (or  claude --resume  to pick one)\r\n"
+            let msg = "\r\n\u{23F8}  Paused by Mac Memory Monitor to free memory. Your conversation is saved.\r\n   Resume it with:  \(command)\r\n"
             if let h = FileHandle(forWritingAtPath: "/dev/\(tty)") {
                 h.write(Data(msg.utf8)); try? h.close()
             }
@@ -556,6 +689,7 @@ final class Monitor: ObservableObject {
 
     func killScript(_ g: ProcGroup) {
         terminate(pids: g.pids, label: g.name, rootFirst: g.rootPid)
+        noteFreed(g.memory, .app)
     }
 
     /// SIGTERM (polite: lets the process save/clean up), then SIGKILL whatever ignored it.

@@ -3,6 +3,7 @@ import Foundation
 /// What Claude Code itself knows about a running session: its title, when it was last used, how big its history is.
 /// Found via the session id in the process arguments (`--resume=<id>`) → `~/.claude/projects/*/<id>.jsonl`.
 struct SessionInfo {
+    var id: String?              // conversation id, for `claude --resume <id>` / `codex resume <id>`
     var title: String?
     var lastActivity: Date?      // the conversation file is written on every message → true "last used" time
     var transcriptBytes: UInt64 = 0
@@ -24,7 +25,8 @@ final class ClaudeSessionLookup {
         if path.isEmpty, !cwd.isEmpty { path = newestTranscript(in: cwd) ?? "" }
         guard !path.isEmpty, let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return SessionInfo() }
         let mtime = attrs[.modificationDate] as? Date
-        var info = SessionInfo(lastActivity: mtime, transcriptBytes: (attrs[.size] as? NSNumber)?.uint64Value ?? 0)
+        var info = SessionInfo(id: ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
+                               lastActivity: mtime, transcriptBytes: (attrs[.size] as? NSNumber)?.uint64Value ?? 0)
         if let cached = titleCache[path], cached.0 == mtime { info.title = cached.1 } else {
             let t = readTitle(path)
             titleCache[path] = (mtime ?? .distantPast, t)
@@ -92,5 +94,46 @@ struct MCPAudit {
             return name
         }
         return MCPAudit(globalLocalServers: local.sorted())
+    }
+}
+
+/// Codex keeps each conversation in ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl, whose first line records
+/// the folder it runs in. A running session = the newest such file for its folder, created after the process started.
+final class CodexSessionLookup {
+    private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
+    private var cwdCache: [String: String] = [:]   // file path → folder from its first line
+
+    func info(cwd: String, started: Date, args: [String]) -> SessionInfo {
+        let fm = FileManager.default
+        var best: (URL, Date, UInt64)?
+        for back in 0...2 {   // today and the two days before (a session started near midnight, or resumed)
+            let day = Calendar.current.dateComponents([.year, .month, .day], from: Date().addingTimeInterval(-Double(back) * 86_400))
+            let dir = root.appendingPathComponent(String(format: "%04d/%02d/%02d", day.year!, day.month!, day.day!))
+            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
+            where f.pathExtension == "jsonl" {
+                let v = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                guard let m = v?.contentModificationDate, m > started.addingTimeInterval(-60), folder(f) == cwd else { continue }
+                if best == nil || m > best!.1 { best = (f, m, UInt64(v?.fileSize ?? 0)) }
+            }
+        }
+        // `codex resume <id>` names its conversation in the arguments.
+        let argID = args.firstIndex(of: "resume").flatMap { i in i + 1 < args.count && !args[i + 1].hasPrefix("-") ? args[i + 1] : nil }
+        guard let best else { return SessionInfo(id: argID) }
+        let name = best.0.deletingPathExtension().lastPathComponent   // rollout-2026-07-30T21-16-48-<uuid>
+        let id = name.count >= 36 ? String(name.suffix(36)) : argID
+        return SessionInfo(id: id, lastActivity: best.1, transcriptBytes: best.2)
+    }
+
+    private func folder(_ f: URL) -> String? {
+        if let c = cwdCache[f.path] { return c }
+        guard let h = FileHandle(forReadingAtPath: f.path) else { return nil }
+        defer { try? h.close() }
+        let head = String(decoding: (try? h.read(upToCount: 8192)) ?? Data(), as: UTF8.self)
+        guard let r = head.range(of: "\"cwd\":\"") else { return nil }
+        let rest = head[r.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let c = String(rest[..<end]).replacingOccurrences(of: "\\/", with: "/")
+        cwdCache[f.path] = c
+        return c
     }
 }

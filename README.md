@@ -67,10 +67,16 @@ cd MacMemoryMonitor
 - Spots apps whose memory keeps climbing and offers a restart
 - Quits apps you've marked ⚡ when your Mac is about to freeze
 
-**Made for Claude Code users**
-- Every session grouped with its helper processes, shown by title and when you last used it
-- Pauses sessions you haven't used in a while — from the Claude app or a terminal (it tells you how to resume). The conversation stays saved, and it never pauses one that's still working
+**Made for Claude Code and Codex users**
+- Every session grouped with its helper processes and MCP servers, shown by title and how long it's been idle
+- Pauses sessions you haven't used in a while, from the Claude app or a terminal. The conversation stays saved, it never pauses one that's still working, and paused sessions get a one-click **Resume**
+- Flags very long chats, with a one-click copy of `/compact`
 - Restarts the Claude app while you're away (its window grows to 2+ GB over a few days)
+
+**Easy to set up**
+- Pick Gentle, Balanced or Aggressive, or fine-tune each feature in Settings
+- Right-click the menu bar item for quick actions; optionally show a mini graph there
+- Updates install in place, in one click
 
 Press **⌥⌘M** anywhere to open the panel.
 
