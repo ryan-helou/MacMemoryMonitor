@@ -10,7 +10,7 @@
 
 <br><br>
 
-<img src="docs/demo.gif" width="380" alt="Demo: the panel, tips, history, disk cleanup and settings">
+<img src="docs/demo.gif" width="380" alt="Demo: what is using your memory, one-click quit, pausing idle Claude Code and Codex sessions, history and settings">
 
 </div>
 
@@ -88,7 +88,7 @@ Press **⌥⌘M** anywhere to open the panel.
 
 ## Settings
 
-<p align="center"><img src="docs/settings.png" width="300" alt="Settings: options appear under each switch"></p>
+<p align="center"><img src="docs/settings.png" width="300" alt="Settings: presets, and each automatic feature with its options"></p>
 
 Everything automatic can be switched off or tuned in **Settings** (gear icon): how long before sessions pause, when to warn you, what the menu bar shows, how sensitive it is, which tips you see, and more. **Reset to defaults** undoes it all.
 

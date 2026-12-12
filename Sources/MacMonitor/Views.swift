@@ -312,7 +312,8 @@ struct GroupRow: View {
         self.indent = indent
         if Demo.on {
             _hovering = State(initialValue: Demo.env["MM_HOVER"] == group.id)
-            _expanded = State(initialValue: Demo.env["MM_EXPAND"].map { $0 == group.id || ($0 == "1" && group.id == "claude-all") } ?? false)
+            _expanded = State(initialValue: Demo.env["MM_EXPAND"].map { e in
+                e.split(separator: ",").contains { $0 == group.id || ($0 == "1" && group.id == "claude-all") } } ?? false)
         }
     }
 
