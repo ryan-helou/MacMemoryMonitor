@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.1
+- New app icon.
+
 ## 1.6.0
 - **Codex support:** Codex CLI sessions get their own row next to Claude Code, with the same pause and resume.
 - **Resume paused sessions** in one click, listed under each agent's row.
